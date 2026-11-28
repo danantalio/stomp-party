@@ -1,0 +1,11 @@
+[package]
+name = "vision"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+depth_input = { path = "../depth_input" }
+calibration = { path = "../calibration" }
+serde = { workspace = true }
+thiserror = { workspace = true }

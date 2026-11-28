@@ -1,0 +1,43 @@
+{
+  "version": 1,
+  "all_passed": true,
+  "steps": [
+    {
+      "step": "flash_auto_calibration",
+      "passed": true,
+      "detail": "max homography reprojection error 0.231 px (< 1.0 px)"
+    },
+    {
+      "step": "baseline_plane_fit",
+      "passed": true,
+      "detail": "30-frame baseline valid=100.0%, 3D tilt=31.7 deg"
+    },
+    {
+      "step": "move",
+      "passed": true,
+      "detail": "2 angled floor players tracked across 0.158 norm displacement; max parallax error 0.0254 (< 0.03); 4 ripples spawned"
+    },
+    {
+      "step": "act",
+      "passed": true,
+      "detail": "3 simultaneous foam balls popped 3/3 targets on same frame; score=1850 combo=x3 high_score=1850"
+    },
+    {
+      "step": "hud",
+      "passed": true,
+      "detail": "HUD verified in GameCanvas (score=true, combo=true, timer=true)"
+    }
+  ],
+  "metrics": {
+    "wall_plane_tilt_deg": 31.731201,
+    "wall_valid_pixel_ratio": 1.0,
+    "homography_max_error_px": 0.23116277,
+    "wall_simultaneous_hits": 3,
+    "target_smash_score": 1850,
+    "target_smash_combo": 3,
+    "target_smash_high_score": 1850,
+    "floor_parallax_max_error_norm": 0.025427235,
+    "floor_ripples_spawned": 4,
+    "mean_vision_processing_us": 17125
+  }
+}

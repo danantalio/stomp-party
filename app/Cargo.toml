@@ -1,0 +1,32 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/depth_input",
+    "crates/calibration",
+    "crates/vision",
+    "crates/arcade_core",
+    "crates/app",
+]
+default-members = ["crates/app"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+
+[workspace.dependencies]
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+thiserror = "2.0"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+crossbeam-channel = "0.5"
+nalgebra = "0.33"
+toml = "0.8"
+directories = "6.0"
+png = "0.17"
+eframe = "0.31"
+egui = "0.31"
+winit = "0.30"
+rodio = { version = "0.20", default-features = false }
+libloading = "0.8"

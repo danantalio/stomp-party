@@ -1,0 +1,11 @@
+[package]
+name = "calibration"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+depth_input = { path = "../depth_input" }
+nalgebra = { workspace = true }
+serde = { workspace = true }
+thiserror = { workspace = true }

@@ -1,0 +1,19 @@
+[package]
+name = "depth_input"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[features]
+default = []
+# Kept as a compatibility feature flag; Orbbec SDK v2 is loaded dynamically at runtime
+# via pure-Rust `libloading` so default builds work with real Orbbec cameras AND still
+# compile with zero C++/CMake prerequisites.
+orbbec = []
+
+[dependencies]
+serde = { workspace = true }
+thiserror = { workspace = true }
+tracing = { workspace = true }
+crossbeam-channel = { workspace = true }
+libloading = { workspace = true }
