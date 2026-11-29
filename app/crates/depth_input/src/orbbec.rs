@@ -964,6 +964,10 @@ fn capture_loop(
     color_drain: Receiver<ColorFrame>,
 ) {
     let start_time = Instant::now();
+    let diagnostics_enabled = std::env::var_os("DEPTH_ARCADE_PERF_DIAGNOSTICS").is_some();
+    let mut diagnostic_window_started = Instant::now();
+    let mut diagnostic_framesets = 0u32;
+    let mut diagnostic_depth_frames = 0u32;
 
     while !stop_flag.load(Ordering::Relaxed) {
         let want_color = color_flag.load(Ordering::Relaxed);
@@ -1040,6 +1044,9 @@ fn capture_loop(
                 }
 
                 consecutive_timeouts = 0;
+                if diagnostics_enabled {
+                    diagnostic_framesets += 1;
+                }
                 let ts_ms = start_time.elapsed().as_millis() as u64;
 
                 // Extract Depth Frame (16-bit mm, 0 = invalid).
@@ -1049,6 +1056,9 @@ fn capture_loop(
                     if let Some(df) =
                         extract_depth_frame(&session.api, depth_ptr, ts_ms, session.fallback_intrinsics)
                     {
+                        if diagnostics_enabled {
+                            diagnostic_depth_frames += 1;
+                        }
                         push_dropping_oldest(&depth_tx, &depth_drain, df);
                     }
                     (session.api.ob_delete_frame)(depth_ptr, &mut err);
@@ -1072,6 +1082,22 @@ fn capture_loop(
 
                 (session.api.ob_delete_frame)(frameset, &mut err);
                 session.api.clear_error(&mut err);
+
+                if diagnostics_enabled
+                    && diagnostic_window_started.elapsed() >= Duration::from_secs(1)
+                {
+                    let elapsed = diagnostic_window_started.elapsed().as_secs_f64();
+                    tracing::info!(
+                        target: "performance",
+                        capture_framesets_per_sec = diagnostic_framesets as f64 / elapsed,
+                        capture_depth_frames_per_sec =
+                            diagnostic_depth_frames as f64 / elapsed,
+                        "PERF-DIAG Orbbec capture"
+                    );
+                    diagnostic_window_started = Instant::now();
+                    diagnostic_framesets = 0;
+                    diagnostic_depth_frames = 0;
+                }
             }
         }
 

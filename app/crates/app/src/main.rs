@@ -25,7 +25,9 @@ use egui::{
     ViewportId,
 };
 use std::path::PathBuf;
-use std::time::Instant;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
 use vision::{InteractionFrame, SurfaceProfile, VisionConfig, VisionPipeline};
 
 #[derive(Default, Debug)]
@@ -39,6 +41,7 @@ struct CliArgs {
     probe_camera: bool,
     start_wizard: bool,
     demo: bool,
+    performance_diagnostics: bool,
 }
 
 fn parse_args() -> CliArgs {
@@ -83,6 +86,9 @@ fn parse_args() -> CliArgs {
             "--start-wizard" => {
                 out.start_wizard = true;
             }
+            "--performance-diagnostics" => {
+                out.performance_diagnostics = true;
+            }
             _ => {}
         }
     }
@@ -98,6 +104,9 @@ fn main() {
         .try_init();
 
     let cli = parse_args();
+    if cli.performance_diagnostics {
+        std::env::set_var("DEPTH_ARCADE_PERF_DIAGNOSTICS", "1");
+    }
 
     // Register any explicit or staged OrbbecSDK runtime path before discovering cameras.
     if let Some(ref sdk) = cli.sdk_lib {
@@ -214,6 +223,156 @@ struct MonitorInfo {
     size: [f32; 2],
 }
 
+#[cfg(target_os = "macos")]
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct CgPoint {
+    x: f64,
+    y: f64,
+}
+
+#[cfg(target_os = "macos")]
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct CgSize {
+    width: f64,
+    height: f64,
+}
+
+#[cfg(target_os = "macos")]
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct CgRect {
+    origin: CgPoint,
+    size: CgSize,
+}
+
+#[cfg(target_os = "macos")]
+#[link(name = "CoreGraphics", kind = "framework")]
+extern "C" {
+    fn CGGetActiveDisplayList(
+        max_displays: u32,
+        active_displays: *mut u32,
+        display_count: *mut u32,
+    ) -> i32;
+    fn CGDisplayBounds(display: u32) -> CgRect;
+    fn CGDisplayIsMain(display: u32) -> u32;
+}
+
+#[cfg(target_os = "macos")]
+fn detect_monitors() -> Result<Vec<MonitorInfo>, String> {
+    let mut display_count = 0;
+    let status = unsafe {
+        CGGetActiveDisplayList(0, std::ptr::null_mut(), &mut display_count)
+    };
+    if status != 0 {
+        return Err(format!("CGGetActiveDisplayList failed with code {status}"));
+    }
+    if display_count == 0 {
+        return Err("macOS reported no active displays".into());
+    }
+
+    let mut display_ids = vec![0; display_count as usize];
+    let status = unsafe {
+        CGGetActiveDisplayList(display_count, display_ids.as_mut_ptr(), &mut display_count)
+    };
+    if status != 0 {
+        return Err(format!("CGGetActiveDisplayList failed with code {status}"));
+    }
+    display_ids.truncate(display_count as usize);
+
+    let mut displays: Vec<_> = display_ids
+        .into_iter()
+        .map(|display_id| {
+            let bounds = unsafe { CGDisplayBounds(display_id) };
+            let is_main = unsafe { CGDisplayIsMain(display_id) } != 0;
+            (is_main, bounds)
+        })
+        .collect();
+    displays.sort_by(|(a_main, a), (b_main, b)| {
+        b_main
+            .cmp(a_main)
+            .then_with(|| a.origin.x.total_cmp(&b.origin.x))
+            .then_with(|| a.origin.y.total_cmp(&b.origin.y))
+    });
+
+    let mut external_index = 0;
+    let monitors: Vec<_> = displays
+        .into_iter()
+        .enumerate()
+        .map(|(index, (is_main, bounds))| {
+            let width = bounds.size.width as f32;
+            let height = bounds.size.height as f32;
+            if !width.is_finite() || !height.is_finite() || width <= 0.0 || height <= 0.0 {
+                return Err(format!("display {index} reported invalid bounds"));
+            }
+
+            let label = if is_main {
+                format!("Primary Display ({width:.0}x{height:.0})")
+            } else {
+                external_index += 1;
+                format!("External Display {external_index} ({width:.0}x{height:.0})")
+            };
+            Ok(MonitorInfo {
+                index,
+                label,
+                origin: [bounds.origin.x as f32, bounds.origin.y as f32],
+                size: [width, height],
+            })
+        })
+        .collect::<Result<_, _>>()?;
+
+    Ok(monitors)
+}
+
+#[cfg(not(target_os = "macos"))]
+fn detect_monitors() -> Result<Vec<MonitorInfo>, String> {
+    Ok(vec![
+        MonitorInfo {
+            index: 0,
+            label: "Primary Display (Windowed 960x540)".into(),
+            origin: [1300.0, 60.0],
+            size: [960.0, 540.0],
+        },
+        MonitorInfo {
+            index: 1,
+            label: "Secondary Projector (1920x1080 Borderless)".into(),
+            origin: [1920.0, 0.0],
+            size: [1920.0, 1080.0],
+        },
+    ])
+}
+
+struct PerformanceDiagnostics {
+    started_at: Instant,
+    ui_updates: u32,
+    depth_frames: u32,
+    vision_time: Duration,
+    preview_time: Duration,
+    engine_time: Duration,
+    top_bar_time: Duration,
+    content_time: Duration,
+    projector_schedule_time: Duration,
+    update_time: Duration,
+}
+
+impl PerformanceDiagnostics {
+    fn new() -> Self {
+        Self {
+            started_at: Instant::now(),
+            ui_updates: 0,
+            depth_frames: 0,
+            vision_time: Duration::ZERO,
+            preview_time: Duration::ZERO,
+            engine_time: Duration::ZERO,
+            top_bar_time: Duration::ZERO,
+            content_time: Duration::ZERO,
+            projector_schedule_time: Duration::ZERO,
+            update_time: Duration::ZERO,
+        }
+    }
+}
+
 struct ArcadeApp {
     cli: CliArgs,
     store: PresetStore,
@@ -259,6 +418,9 @@ struct ArcadeApp {
     fps_counter: u32,
     fps_timer: Instant,
     measured_fps: f32,
+    performance_diagnostics: Option<PerformanceDiagnostics>,
+    projector_paint_nanos: Option<Arc<AtomicU64>>,
+    projector_paint_count: Option<Arc<AtomicU64>>,
 
     // Background 10s .depthclip recorder
     recorder: Option<(DepthRecorder, Instant)>,
@@ -364,22 +526,34 @@ impl ArcadeApp {
             SurfaceProfile::Floor => 1,
         };
 
-        let monitors = vec![
-            MonitorInfo {
+        let monitors = detect_monitors().unwrap_or_else(|error| {
+            tracing::warn!(%error, "Could not detect displays; using fallback display geometry");
+            vec![MonitorInfo {
                 index: 0,
-                label: "Primary Display (Windowed 960x540)".into(),
-                origin: [1300.0, 60.0],
-                size: [960.0, 540.0],
-            },
-            MonitorInfo {
-                index: 1,
-                label: "Secondary Projector (1920x1080 Borderless)".into(),
-                origin: [1920.0, 0.0],
-                size: [1920.0, 1080.0],
-            },
-        ];
+                label: "Primary Display (1280x720 fallback)".into(),
+                origin: [0.0, 0.0],
+                size: [1280.0, 720.0],
+            }]
+        });
+        let projector_fullscreen = preset.projector_monitor_index > 0
+            && preset.projector_monitor_index < monitors.len();
+        tracing::info!(
+            monitors = ?monitors,
+            projector_monitor_index = preset.projector_monitor_index,
+            projector_fullscreen,
+            "Projector output display configuration"
+        );
 
         let audio = AudioEngine::spawn(cli.screenshot_png.is_none());
+        let performance_diagnostics = cli
+            .performance_diagnostics
+            .then(PerformanceDiagnostics::new);
+        let projector_paint_nanos = cli
+            .performance_diagnostics
+            .then(|| Arc::new(AtomicU64::new(0)));
+        let projector_paint_count = cli
+            .performance_diagnostics
+            .then(|| Arc::new(AtomicU64::new(0)));
 
         // Auto-open Wizard on first launch when no preset exists (except --demo or --screenshot).
         let start_in_dashboard =
@@ -400,7 +574,7 @@ impl ArcadeApp {
             active_game_idx,
             paused: false,
             blank_projector: false,
-            projector_fullscreen: false,
+            projector_fullscreen,
             monitors,
             app_mode: if start_in_dashboard {
                 AppMode::Dashboard
@@ -422,12 +596,15 @@ impl ArcadeApp {
             last_color: None,
             last_interaction: InteractionFrame::default(),
             last_canvas: GameCanvas::new(16.0 / 9.0),
-            preview_image: ColorImage::new([848, 480], Color32::BLACK),
+            preview_image: ColorImage::filled([848, 480], Color32::BLACK),
             preview_texture: None,
             last_tick: Instant::now(),
             fps_counter: 0,
             fps_timer: Instant::now(),
             measured_fps: 60.0,
+            performance_diagnostics,
+            projector_paint_nanos,
+            projector_paint_count,
             recorder: None,
             admin_relaunch_rx: None,
             frame_count: 0,
@@ -490,11 +667,17 @@ impl ArcadeApp {
             "Preparing camera runtime and waiting for macOS administrator prompt (Touch ID / password)...".into(),
             false,
         ));
+        let performance_diagnostics = self.cli.performance_diagnostics;
 
         let _ = std::thread::Builder::new()
             .name("macos-admin-relaunch".into())
             .spawn(move || {
-                let res = launch_elevated_macos(&exe_path, &config_dir, sdk_src_dir.as_deref());
+                let res = launch_elevated_macos(
+                    &exe_path,
+                    &config_dir,
+                    sdk_src_dir.as_deref(),
+                    performance_diagnostics,
+                );
                 let _ = tx.send(res);
             });
     }
@@ -567,6 +750,9 @@ impl ArcadeApp {
     }
 
     fn tick_engine(&mut self, ctx: &egui::Context) {
+        if let Some(diagnostics) = &mut self.performance_diagnostics {
+            diagnostics.ui_updates += 1;
+        }
         let now = Instant::now();
         let dt = now.duration_since(self.last_tick).as_secs_f32().clamp(0.001, 0.05);
         self.last_tick = now;
@@ -637,6 +823,9 @@ impl ArcadeApp {
         // Poll latest non-blocking camera frames.
         if let Some(depth) = self.camera.try_next_depth_frame() {
             self.fps_counter += 1;
+            if let Some(diagnostics) = &mut self.performance_diagnostics {
+                diagnostics.depth_frames += 1;
+            }
             if self.fps_timer.elapsed().as_secs_f32() >= 0.5 {
                 self.measured_fps = self.fps_counter as f32 / self.fps_timer.elapsed().as_secs_f32();
                 self.fps_counter = 0;
@@ -700,7 +889,11 @@ impl ArcadeApp {
                 }
             }
 
+            let vision_started = Instant::now();
             self.last_interaction = self.vision.process_frame(&depth);
+            if let Some(diagnostics) = &mut self.performance_diagnostics {
+                diagnostics.vision_time += vision_started.elapsed();
+            }
             self.last_depth = Some(depth);
         }
 
@@ -744,7 +937,11 @@ impl ArcadeApp {
         }
 
         // Refresh reusable in-place preview texture (zero per-frame texture recreation!).
+        let preview_started = Instant::now();
         self.update_preview_texture(ctx);
+        if let Some(diagnostics) = &mut self.performance_diagnostics {
+            diagnostics.preview_time += preview_started.elapsed();
+        }
 
         // Update active game or build wizard projector canvas.
         let aspect = 16.0 / 9.0;
@@ -827,6 +1024,54 @@ impl ArcadeApp {
                 std::process::exit(0);
             }
         }
+    }
+
+    fn report_performance_diagnostics(&mut self) {
+        let Some(diagnostics) = &mut self.performance_diagnostics else {
+            return;
+        };
+        let elapsed = diagnostics.started_at.elapsed();
+        if elapsed < Duration::from_secs(1) {
+            return;
+        }
+
+        let seconds = elapsed.as_secs_f64();
+        let projector_paint_nanos = self
+            .projector_paint_nanos
+            .as_ref()
+            .map(|time| time.swap(0, Ordering::Relaxed))
+            .unwrap_or_default();
+        let projector_paint_count = self
+            .projector_paint_count
+            .as_ref()
+            .map(|count| count.swap(0, Ordering::Relaxed))
+            .unwrap_or_default();
+        tracing::info!(
+            target: "performance",
+            ui_updates_per_sec = diagnostics.ui_updates as f64 / seconds,
+            projector_paints_per_sec = projector_paint_count as f64 / seconds,
+            app_depth_frames_per_sec = diagnostics.depth_frames as f64 / seconds,
+            vision_ms_total = diagnostics.vision_time.as_secs_f64() * 1000.0,
+            preview_ms_total = diagnostics.preview_time.as_secs_f64() * 1000.0,
+            engine_ms_total = diagnostics.engine_time.as_secs_f64() * 1000.0,
+            top_bar_ms_total = diagnostics.top_bar_time.as_secs_f64() * 1000.0,
+            content_ms_total = diagnostics.content_time.as_secs_f64() * 1000.0,
+            projector_schedule_ms_total =
+                diagnostics.projector_schedule_time.as_secs_f64() * 1000.0,
+            projector_paint_ms_total = projector_paint_nanos as f64 / 1_000_000.0,
+            update_ms_total = diagnostics.update_time.as_secs_f64() * 1000.0,
+            "PERF-DIAG main loop"
+        );
+        diagnostics.started_at = Instant::now();
+        diagnostics.ui_updates = 0;
+        diagnostics.depth_frames = 0;
+        diagnostics.vision_time = Duration::ZERO;
+        diagnostics.preview_time = Duration::ZERO;
+        diagnostics.engine_time = Duration::ZERO;
+        diagnostics.top_bar_time = Duration::ZERO;
+        diagnostics.content_time = Duration::ZERO;
+        diagnostics.projector_schedule_time = Duration::ZERO;
+        diagnostics.update_time = Duration::ZERO;
     }
 
     fn tick_auto_flash(&mut self) {
@@ -1007,7 +1252,7 @@ impl ArcadeApp {
                     let w = depth.width as usize;
                     let h = depth.height as usize;
                     if self.preview_image.size != [w, h] {
-                        self.preview_image = ColorImage::new([w, h], Color32::BLACK);
+                        self.preview_image = ColorImage::filled([w, h], Color32::BLACK);
                     }
                     for (dst, &z) in self.preview_image.pixels.iter_mut().zip(depth.data_mm.iter()) {
                         if z == 0 {
@@ -1027,7 +1272,7 @@ impl ArcadeApp {
                     let w = color.width as usize;
                     let h = color.height as usize;
                     if self.preview_image.size != [w, h] {
-                        self.preview_image = ColorImage::new([w, h], Color32::BLACK);
+                        self.preview_image = ColorImage::filled([w, h], Color32::BLACK);
                     }
                     for (dst, rgb) in self
                         .preview_image
@@ -2598,14 +2843,18 @@ impl ArcadeApp {
 
         let blank = self.blank_projector;
         let canvas = self.last_canvas.clone();
+        let projector_paint_nanos = self.projector_paint_nanos.clone();
+        let projector_paint_count = self.projector_paint_count.clone();
+        let root_ctx = ctx.clone();
 
-        ctx.show_viewport_immediate(
+        ctx.show_viewport_deferred(
             ViewportId::from_hash_of("projector_output_viewport"),
             builder,
             move |pctx, class| {
                 if matches!(class, ViewportClass::Embedded) {
                     return;
                 }
+                let paint_started = Instant::now();
                 egui::CentralPanel::default()
                     .frame(egui::Frame::NONE.fill(Color32::BLACK))
                     .show(pctx, |ui| {
@@ -2617,7 +2866,15 @@ impl ArcadeApp {
                             paint_game_canvas(&painter, rect, &canvas);
                         }
                     });
-                pctx.request_repaint();
+                if let Some(total_nanos) = &projector_paint_nanos {
+                        total_nanos
+                            .fetch_add(paint_started.elapsed().as_nanos() as u64, Ordering::Relaxed);
+                }
+                if let Some(count) = &projector_paint_count {
+                    count.fetch_add(1, Ordering::Relaxed);
+                }
+                root_ctx.request_repaint();
+                pctx.request_repaint_after(Duration::from_millis(16));
             },
         );
     }
@@ -2625,18 +2882,41 @@ impl ArcadeApp {
 
 impl eframe::App for ArcadeApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        let update_started = Instant::now();
+        let phase_started = Instant::now();
         self.tick_engine(ctx);
-        self.render_top_bar(ctx);
+        if let Some(diagnostics) = &mut self.performance_diagnostics {
+            diagnostics.engine_time += phase_started.elapsed();
+        }
 
+        let phase_started = Instant::now();
+        self.render_top_bar(ctx);
+        if let Some(diagnostics) = &mut self.performance_diagnostics {
+            diagnostics.top_bar_time += phase_started.elapsed();
+        }
+
+        let phase_started = Instant::now();
         match self.app_mode {
             AppMode::Wizard(step) => self.render_wizard(ctx, step),
             AppMode::Dashboard => self.render_dashboard(ctx),
         }
+        if let Some(diagnostics) = &mut self.performance_diagnostics {
+            diagnostics.content_time += phase_started.elapsed();
+        }
 
+        let phase_started = Instant::now();
         self.render_projector_viewport(ctx);
+        if let Some(diagnostics) = &mut self.performance_diagnostics {
+            diagnostics.projector_schedule_time += phase_started.elapsed();
+        }
 
         // Keep rendering continuously at 60 FPS even while unfocused (required for --screenshot & live camera!).
         ctx.request_repaint();
+
+        if let Some(diagnostics) = &mut self.performance_diagnostics {
+            diagnostics.update_time += update_started.elapsed();
+        }
+        self.report_performance_diagnostics();
     }
 }
 
@@ -3176,6 +3456,7 @@ fn launch_elevated_macos(
     exe_path: &std::path::Path,
     config_dir: &std::path::Path,
     sdk_src_dir: Option<&std::path::Path>,
+    performance_diagnostics: bool,
 ) -> Result<(), String> {
     let (launch_exe, staged_sdk) = stage_runtime_for_elevation(exe_path, config_dir, sdk_src_dir)?;
 
@@ -3188,12 +3469,23 @@ fn launch_elevated_macos(
         .as_ref()
         .map(|p| format!(" --sdk-lib {}", shell_quote(&p.to_string_lossy())))
         .unwrap_or_default();
-    let shell_cmd = format!(
-        "{} --config-dir {}{} </dev/null >/dev/null 2>&1 &",
-        shell_quote(&exe_str),
-        shell_quote(&cfg_str),
-        sdk_flag
-    );
+    let shell_cmd = if performance_diagnostics {
+        let log_path = config_dir.join("performance-diagnostics.log");
+        format!(
+            "RUST_LOG=info {} --config-dir {}{} --performance-diagnostics </dev/null >>{} 2>&1 &",
+            shell_quote(&exe_str),
+            shell_quote(&cfg_str),
+            sdk_flag,
+            shell_quote(&log_path.to_string_lossy())
+        )
+    } else {
+        format!(
+            "{} --config-dir {}{} </dev/null >/dev/null 2>&1 &",
+            shell_quote(&exe_str),
+            shell_quote(&cfg_str),
+            sdk_flag
+        )
+    };
     let script = format!(
         "do shell script \"{}\" with administrator privileges",
         applescript_escape(&shell_cmd)

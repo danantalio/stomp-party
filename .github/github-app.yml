@@ -1,0 +1,3 @@
+scripts:
+  - name: Start Depth Arcade
+    command: cargo run --manifest-path app/Cargo.toml -p app -- --performance-diagnostics

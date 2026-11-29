@@ -2,7 +2,7 @@
 
 ## 1. Deep-Module Workspace DAG
 
-This Rust workspace strictly follows **Deep Module** boundaries with zero dependency leakage across crates:
+This Rust workspace uses **Deep Module** boundaries to isolate responsibilities. Current Dependency Rule concerns are listed under `## Layer Map & Dependency Rule` below:
 
 ```text
 app/
@@ -52,6 +52,8 @@ cargo run -p app -- --demo
 
 ## 3. Orbbec Gemini 335 Hardware Setup
 
+On macOS, the projector viewport uses active CoreGraphics display bounds rather than assumed monitor coordinates. The saved projector monitor selection is used for output placement; a selected non-primary display gets a borderless window sized and positioned to that display rather than native fullscreen.
+
 The Orbbec Gemini 335 driver (`crates/depth_input/src/orbbec.rs`) loads **OrbbecSDK v2** (`libOrbbecSDK.dylib` / `libOrbbecSDK.so`) dynamically at runtime on a dedicated OS capture thread with a capacity-2 bounded `crossbeam_channel` (dropping stale frames on backpressure) and automatic 1-second USB hot-plug reconnection.
 
 ### macOS (Apple Silicon & Intel)
@@ -100,3 +102,40 @@ Zero changes are required in `depth_input`, `calibration`, or `vision`:
    - Emit `new_high_score: Some(score)` on round completion if your game has rounds.
 3. Add a boundary unit test in `crates/arcade_core/tests/contract.rs`.
 4. Register `Box::new(YourGame::new())` in `ArcadeApp::new` inside `crates/app/src/main.rs`.
+
+## Layer Map & Dependency Rule
+
+The workspace dependency graph is acyclic. Business rules and algorithms remain independently testable; UI, audio, local storage, and hardware composition live at the edge.
+
+| Layer | Components | Responsibility |
+|---|---|---|
+| Business rules | `arcade_core`, `calibration`, `vision` | Game simulation and canvas model; geometric calibration; depth-frame interaction tracking. These crates do not depend on the app UI. |
+| Input boundary contracts and drivers | `depth_input` | Defines `DepthSource`, `DriverFactory`, and frame DTOs; supplies Mock, Recorded, and Orbbec implementations. `calibration` and `vision` consume only `CameraIntrinsics`, `ColorFrame`, and `DepthFrame`; vendor symbols stay in `depth_input::orbbec`. |
+| Application adapters and composition root | `app` | Wires the crates and adapts game/vision outputs to egui, audio to rodio, and presets/clips to local TOML/filesystem storage. |
+| Frameworks and external drivers | `eframe`/`egui`/`winit`, `rodio`, `directories`/`toml`, Orbbec SDK | Platform UI, audio, local storage, and camera hardware details. The Orbbec SDK is dynamically loaded only by `depth_input::orbbec`. |
+
+Current source dependency graph:
+
+```text
+app -> arcade_core, vision, calibration, depth_input
+vision -> calibration, depth_input
+calibration -> depth_input
+arcade_core -> serde, png
+depth_input -> serde, thiserror, tracing, crossbeam-channel, libloading
+```
+
+| Violation | Location | Fix | Status | Owner | Priority |
+|---|---|---|---|---|---|
+| PNG file encoding and its `png` dependency are inside `arcade_core` | `crates/arcade_core/src/rasterizer.rs::save_rgba_png` | Move PNG encoding to `app` or a presentation adapter; keep `RgbaImage` and canvas rasterization in `arcade_core` | Tracked; defer the code move to a separate boundary change | arcade_core maintainers | P1 |
+| Core `Rgba` derives Serde traits without an in-repository serialization consumer | `crates/arcade_core/src/lib.rs::Rgba` | Confirm an external serialization contract; otherwise remove the derives or serialize through an outer DTO | Tracked; defer until the consumer contract is confirmed | arcade_core maintainers | P2 |
+
+Business-rule test suites run without the UI/runtime: `cargo test -p arcade_core -p calibration -p vision`. The workspace gate is `cargo test --workspace`.
+
+## Decision Log
+
+| Date | Decision | Rationale |
+|---|---|---|
+| 2026-11-28 | Keep the current acyclic workspace and single-process application; do not plan a service split. | The product is not in production and has no real-user load baseline; a network boundary would add complexity without a demonstrated need. |
+| 2026-11-28 | Keep Orbbec behind `DepthSource`/`DriverFactory`; do not add another wrapper or split the driver crate in this phase. | Vendor loading and symbols are confined to `depth_input::orbbec`; business crates consume only the input contracts and DTOs. |
+| 2026-11-28 | Defer moving PNG encoding out of `arcade_core` and defer changing `Rgba` Serde traits until their consumers are confirmed. | Both are tracked Dependency Rule concerns; preserve existing tested behavior while the outer adapter and serialization contracts are decided. |
+| 2026-11-28 | Architecture assessment: 7/10. | The graph is acyclic, business-rule tests are framework-free, and `app` is the composition root; the PNG encoder and Serde derives are the two recorded boundary concerns. |
