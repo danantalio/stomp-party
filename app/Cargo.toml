@@ -25,8 +25,16 @@ nalgebra = "0.33"
 toml = "0.8"
 directories = "6.0"
 png = "0.17"
-eframe = "0.31"
-egui = "0.31"
+# Avoid egui's per-frame full font-atlas uploads on mixed-DPI viewports.
+eframe = { version = "0.33.3", default-features = false, features = [
+    "accesskit",
+    "default_fonts",
+    "glow",
+    "wayland",
+    "web_screen_reader",
+    "x11",
+] }
+egui = "0.33.3"
 winit = "0.30"
 rodio = { version = "0.20", default-features = false }
 libloading = "0.8"
